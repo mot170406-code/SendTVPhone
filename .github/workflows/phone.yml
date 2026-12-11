@@ -1,60 +1,106 @@
-name: Send TV Phone APK
-
+name: Send TV Phone Release APK
 on:
   push:
     branches: [main]
+    paths:
+      - SendTVPhone_only.zip
   workflow_dispatch:
-
 permissions:
   contents: write
-
+concurrency:
+  group: sendtv-phone-release
+  cancel-in-progress: false
 jobs:
   phone:
+    if: github.repository == 'mot170406-code/SendTVPhone' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Unpack
-        run: unzip -o SendTVPhone_only.zip -d phone
-
-      - name: Build phone APK
+      - name: Build release
+        id: build
         run: |
+          set -euo pipefail
+          unzip -q SendTVPhone_only.zip -d phone
+          python - <<'PY'
+          import os, re, pathlib
+          text = pathlib.Path('phone/app/build.gradle').read_text()
+          version = re.search(r"(?m)^\s*versionName\s+['\"](\d+\.\d+)['\"]\s*$", text)
+          code = re.search(r'(?m)^\s*versionCode\s+(\d+)\s*$', text)
+          if not version or not code or int(code[1]) < 6707:
+              raise SystemExit('Expected release source 67.6 or newer')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              print('version=' + version[1], file=f)
+              print('code=' + code[1], file=f)
+          PY
           cd phone
-          gradle --no-daemon :app:assembleDebug
-
-      - name: Verify APK
+          gradle --no-daemon :app:assembleRelease
+      - name: Sign release APK
+        env:
+          SIGNING_BUNDLE: ${{ secrets.SENDTV_SIGNING }}
+          VERSION: ${{ steps.build.outputs.version }}
         run: |
-          cp phone/app/build/outputs/apk/debug/app-debug.apk SendTVPhone67.apk
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export SIGN_DIR="$tmp"
+          python - <<'PY'
+          import os, json, base64, pathlib
+          secret = os.environ.get('SIGNING_BUNDLE', '')
+          if not secret:
+              raise SystemExit('Missing GitHub secret SENDTV_SIGNING')
+          bundle = json.loads(base64.b64decode(secret.strip(), validate=True))
+          target = pathlib.Path(os.environ['SIGN_DIR'])
+          (target / 'release.p12').write_bytes(base64.b64decode(bundle['keystore'], validate=True))
+          password = bundle['password']
+          print('::add-mask::' + password)
+          (target / 'password').write_text(password)
+          PY
+          export KEY_PASS="$(cat "$tmp/password")"
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          "$tools/apksigner" verify SendTVPhone67.apk
-          "$tools/aapt" dump badging SendTVPhone67.apk > apk-info.txt
-          grep -F "package: name='app.sendtv.phone'" apk-info.txt
-
+          "$tools/zipalign" -P 16 -f 4 phone/app/build/outputs/apk/release/app-release-unsigned.apk "$tmp/aligned.apk"
+          "$tools/apksigner" sign --ks "$tmp/release.p12" --ks-type PKCS12 --ks-key-alias sendtvphone --ks-pass env:KEY_PASS --key-pass env:KEY_PASS --out "SendTVPhone${VERSION}.apk" "$tmp/aligned.apk"
+          unset KEY_PASS SIGNING_BUNDLE
+      - name: Verify phone APK
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          VERSION_CODE: ${{ steps.build.outputs.code }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "SendTVPhone${VERSION}.apk" | tee cert-info.txt
+          grep -Fi "certificate SHA-256 digest: 3a56d7af955a0e340da592205f00299b6629550ea0764484f54943b37fc6ed89" cert-info.txt
+          "$tools/aapt" dump badging "SendTVPhone${VERSION}.apk" > apk-info.txt
+          grep -F "package: name='app.sendtv.phone' versionCode='${VERSION_CODE}' versionName='${VERSION}'" apk-info.txt
+          grep -F "launchable-activity: name='app.sendtv.phone.MainActivity'" apk-info.txt
+          if grep -q '^application-debuggable' apk-info.txt; then exit 1; fi
+          sha256sum "SendTVPhone${VERSION}.apk" > "SendTVPhone${VERSION}.apk.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: SendTVPhone67
-          path: SendTVPhone67.apk
-
-      - name: Publish
+          name: SendTVPhone${{ steps.build.outputs.version }}
+          path: |
+            SendTVPhone${{ steps.build.outputs.version }}.apk
+            SendTVPhone${{ steps.build.outputs.version }}.apk.sha256
+          if-no-files-found: error
+      - name: Publish phone release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.build.outputs.version }}
         run: |
-          if gh release view v67.0-phone >/dev/null 2>&1; then
-            gh release upload v67.0-phone SendTVPhone67.apk --clobber
+          set -euo pipefail
+          tag="v${VERSION}-phone"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "SendTVPhone${VERSION}.apk" "SendTVPhone${VERSION}.apk.sha256" --clobber
           else
-            gh release create v67.0-phone SendTVPhone67.apk --title "Send TV Phone 67.0" --notes "Android Phone" --prerelease
+            gh release create "$tag" "SendTVPhone${VERSION}.apk" "SendTVPhone${VERSION}.apk.sha256" --target "$GITHUB_SHA" --title "Send TV Phone ${VERSION}" --notes 'Signed release build. Android 7.0+. Play Protect review not yet completed.' --prerelease --latest=false
           fi
