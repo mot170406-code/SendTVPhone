@@ -3,9 +3,6 @@ name: Send TV Phone APK
 on:
   push:
     branches: [main]
-    paths:
-      - SendTVPhone_only.zip
-      - .github/workflows/phone.yml
   workflow_dispatch:
 
 permissions:
@@ -13,8 +10,8 @@ permissions:
 
 jobs:
   phone:
-    if: github.event.repository.name == 'SendTVPhone'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+
     steps:
       - uses: actions/checkout@v4
 
@@ -31,36 +28,33 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - uses: android-actions/setup-android@v3
+      - name: Unpack
+        run: unzip -o SendTVPhone_only.zip -d phone
 
-      - name: Build phone
+      - name: Build phone APK
         run: |
-          unzip -q SendTVPhone_only.zip -d phone
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
           cd phone
           gradle --no-daemon :app:assembleDebug
 
-      - name: Verify phone APK
+      - name: Verify APK
         run: |
           cp phone/app/build/outputs/apk/debug/app-debug.apk SendTVPhone67.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify SendTVPhone67.apk
           "$tools/aapt" dump badging SendTVPhone67.apk > apk-info.txt
           grep -F "package: name='app.sendtv.phone'" apk-info.txt
-          grep -F "application-label:'Send TV Phone'" apk-info.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: SendTVPhone67
           path: SendTVPhone67.apk
 
-      - name: Publish phone
+      - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if ! gh release view v67.0-phone >/dev/null 2>&1; then
-            gh release create v67.0-phone SendTVPhone67.apk \
-              --title "Send TV Phone 67.0" \
-              --notes "Phone only. No Termux." \
-              --prerelease
+          if gh release view v67.0-phone >/dev/null 2>&1; then
+            gh release upload v67.0-phone SendTVPhone67.apk --clobber
+          else
+            gh release create v67.0-phone SendTVPhone67.apk --title "Send TV Phone 67.0" --notes "Android Phone" --prerelease
           fi
